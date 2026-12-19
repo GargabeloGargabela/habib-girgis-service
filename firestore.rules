@@ -1,0 +1,392 @@
+rules_version = '2';
+
+// Security rules for the multi-service platform (ONE Firebase project, many services).
+//
+// Who can do what. Every service lives under /services/{serviceId} and services cannot see each other:
+//   * Nobody signed-out can read or write anything.
+//   * The platform OWNER has a document in /owners (made by hand in the Firebase console; the app never writes it).
+//     The owner counts as an admin of EVERY service (paused ones too) and is the only one who can create a service,
+//     pause or resume it, or list all services.
+//   * A signed-in person is "staff" of a service only if their Google e-mail has a document in THAT service's /staff
+//     and is not suspended. Being staff of one service gives no access to any other service.
+//   * A PAUSED service (services/{serviceId}.paused == true) is closed to its own team as well: only the owner gets in.
+//     The service document and its logo stay readable to the team so the app can show an "under repair" notice.
+//   * /userServices/{email}/services/{serviceId} is the login index ("this e-mail belongs to service X"). It only tells
+//     the app where to look; the staff document is what grants access. Each service's admin can write only the index
+//     entry of THEIR OWN service, and a person can read only their own entries.
+//   * Every staff member can read everything of their service (all servants see all members and follow-up notes).
+//   * Admins (service head + assistants): create/edit/delete members, manage meetings, team and settings.
+//   * Ordinary servants: take attendance, add newcomers (as plain active members), log follow-ups.
+//   * Every attendance/follow-up record is stamped with the writer's e-mail and the server time, and cannot be forged.
+//   * Finance (subscriptions, donations, expenses, per-servant dues arrangements and their settings) is for ADMINS ONLY:
+//     ordinary servants cannot even read it. Every change to it also appends a log entry (who, what, when, before/after)
+//     that nobody can edit or delete.
+//
+// Rules cannot be changed from inside the app: they are written once, generically, so adding a service is only data.
+//
+// Look-up budget: Firestore stops a request that makes too many get()/exists() calls (10 for a single request, 20 for a
+// batched write). One admin write costs up to 4 look-ups here (team entry x3 + the pause flag x1), so the app sends
+// batches of at most 4 writes (RULES_SAFE_BATCH in store.js).
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // ------------------------------------------------------------------ identity
+    function signedIn() {
+      return request.auth != null && request.auth.token.email_verified == true;
+    }
+    function me() {
+      return request.auth.token.email.lower();
+    }
+    // Path of the caller's entry in the team list (document id = lower-case e-mail).
+    function staffPath(sid) {
+      let email = request.auth.token.email.lower();
+      return /databases/$(database)/documents/services/$(sid)/staff/$(email);
+    }
+    function servicePath(sid) {
+      return /databases/$(database)/documents/services/$(sid);
+    }
+    // The platform owner: has a document in /owners (document id = lower-case e-mail).
+    function isOwner() {
+      let email = request.auth.token.email.lower();
+      return signedIn() && exists(/databases/$(database)/documents/owners/$(email));
+    }
+    // Listed in the team of this service and not suspended (says nothing about a pause).
+    function teamMember(sid) {
+      return signedIn() && exists(staffPath(sid)) && get(staffPath(sid)).data.get('active', true) != false;
+    }
+    function teamAdmin(sid) {
+      return teamMember(sid) && get(staffPath(sid)).data.get('role', 'servant') == 'admin';
+    }
+    // False while the owner has paused the service.
+    function isOpen(sid) {
+      return get(servicePath(sid)).data.get('paused', false) != true;
+    }
+    // The checks below are what every data rule uses. The team is let in only while the service is open; the owner always.
+    function isStaff(sid) {
+      return (teamMember(sid) && isOpen(sid)) || isOwner();
+    }
+    function isAdmin(sid) {
+      return (teamAdmin(sid) && isOpen(sid)) || isOwner();
+    }
+
+    // ------------------------------------------------------------------ small validators
+    function str(d, k, max) {
+      return d.get(k, '') is string && d.get(k, '').size() <= max;
+    }
+    function isoDate(v) {
+      return v is string && v.size() == 10;
+    }
+    function optIsoDate(d, k) {
+      return d.get(k, null) == null || isoDate(d[k]);
+    }
+
+    function validStaff(staffId, d) {
+      return d.keys().hasOnly(['email', 'name', 'role', 'active', 'addedBy', 'createdAt'])
+        && d.email == staffId
+        && staffId == staffId.lower()
+        && d.role in ['admin', 'servant']
+        && d.active is bool
+        && d.name is string && d.name.size() <= 120
+        // nobody can lock themselves out
+        && (staffId != me() || (d.role == 'admin' && d.active == true));
+    }
+
+    // The service document: its name, the two lines printed on the cards, the pause state and the settings.
+    // (A service made by hand in the console may hold just a name.)
+    function validService(d) {
+      return d.keys().hasOnly(['name', 'cardTitle', 'cardSubtitle', 'paused', 'pauseNote', 'pausedAt', 'pausedBy',
+                               'settings', 'createdAt', 'createdBy', 'updatedAt', 'updatedBy'])
+        && d.name is string && d.name.size() >= 2 && d.name.size() <= 120
+        && str(d, 'cardTitle', 80) && str(d, 'cardSubtitle', 80)
+        && str(d, 'pauseNote', 500) && str(d, 'pausedBy', 120)
+        && d.get('paused', false) is bool
+        && (d.get('pausedAt', null) == null || d.pausedAt is number)
+        && (!('settings' in d) || d.settings is map);
+    }
+
+    // The service logo, kept in its own small document so the service document (read on every request) stays tiny.
+    // It is a picture the app already shrank to a data address; a script or any other type cannot be stored here.
+    function validBranding(d) {
+      return d.keys().hasOnly(['logo', 'updatedAt', 'updatedBy'])
+        && d.keys().hasAll(['logo'])
+        && d.logo is string && d.logo.size() <= 150000
+        && d.logo.matches('data:image/(png|jpeg|webp);base64,.*');
+    }
+
+    // One login-index entry: "this e-mail belongs to this service". The ids in the path and the fields must agree.
+    function validMembership(email, sid, d) {
+      return d.keys().hasOnly(['email', 'serviceId', 'updatedAt', 'updatedBy'])
+        && d.keys().hasAll(['email', 'serviceId'])
+        && d.email == email
+        && d.serviceId == sid
+        && email == email.lower()
+        && d.get('updatedBy', '') == me();
+    }
+
+    function validFu(f) {
+      return f is map
+        && f.keys().hasOnly(['lastDate', 'lastBy', 'lastOutcome', 'lastType', 'nextAt', 'needsAction'])
+        && isoDate(f.lastDate)
+        && f.lastBy is string && f.lastBy.size() <= 120
+        && f.lastOutcome in ['reached', 'no_answer', 'needs_action']
+        && f.lastType in ['call', 'visit', 'message', 'meeting', 'other']
+        && f.needsAction is bool
+        && (f.get('nextAt', null) == null || isoDate(f.nextAt));
+    }
+
+    function validMember(d) {
+      return d.keys().hasOnly(['kind', 'name', 'phone', 'birthDate', 'gradYear', 'area', 'college', 'job',
+                               'confessor', 'needs', 'notes', 'status', 'assignedTo', 'duty', 'email', 'qr',
+                               'createdAt', 'createdBy', 'updatedAt', 'updatedBy', 'fu'])
+        && d.keys().hasAll(['kind', 'name', 'phone', 'status', 'qr'])
+        && d.kind in ['member', 'servant']
+        && d.name is string && d.name.size() >= 2 && d.name.size() <= 120
+        && d.phone is string && d.phone.size() <= 20
+        && d.status in ['active', 'irregular', 'lapsed', 'moved']
+        && d.qr is string && d.qr.size() >= 8 && d.qr.size() <= 40
+        && optIsoDate(d, 'birthDate')
+        && (d.get('gradYear', null) == null || d.gradYear is number)
+        && str(d, 'area', 120) && str(d, 'college', 120) && str(d, 'job', 120) && str(d, 'confessor', 120)
+        && str(d, 'needs', 2000) && str(d, 'notes', 2000)
+        && (d.get('assignedTo', null) == null || d.assignedTo is string)
+        && (d.get('duty', null) == null || d.duty is string)
+        && (d.get('email', null) == null || (d.email is string && d.email.size() <= 120))
+        && (!('fu' in d) || validFu(d.fu));
+    }
+
+    // What an ordinary servant may add: a plain, active member that is not assigned to anyone.
+    function validNewMemberByServant(d) {
+      return validMember(d)
+        && d.kind == 'member'
+        && d.status == 'active'
+        && d.get('assignedTo', null) == null
+        && d.get('createdBy', '') == me()
+        && !('fu' in d);
+    }
+
+    // The only thing an ordinary servant may change on an existing member: the follow-up summary.
+    function onlyFollowUpChanged() {
+      return request.resource.data.diff(resource.data).affectedKeys().hasOnly(['fu'])
+        && validFu(request.resource.data.fu);
+    }
+
+    function validMeeting(d) {
+      return d.keys().hasOnly(['date', 'type', 'title', 'audience', 'countsForAbsence', 'status',
+                               'createdAt', 'createdBy', 'updatedAt', 'updatedBy'])
+        && isoDate(d.date)
+        && d.type in ['regular', 'servants', 'trip', 'other']
+        && str(d, 'title', 120)
+        && d.audience in ['all', 'servants']
+        && d.countsForAbsence is bool
+        && d.status in ['open', 'closed', 'cancelled'];
+    }
+
+    function validAttendance(attId, d) {
+      return d.keys().hasOnly(['meetingId', 'memberId', 'date', 'state', 'method', 'by', 'byName', 'at', 'ts'])
+        && d.keys().hasAll(['meetingId', 'memberId', 'date', 'state', 'method', 'by', 'at', 'ts'])
+        && d.meetingId is string && d.memberId is string
+        && attId == d.meetingId + '__' + d.memberId
+        && isoDate(d.date)
+        && d.state in ['present', 'excused']
+        && d.method in ['qr', 'manual']
+        && d.by == me()
+        && str(d, 'byName', 120)
+        && d.at is number
+        && d.ts == request.time;
+    }
+
+    function validFollowUp(d) {
+      return d.keys().hasOnly(['memberId', 'memberName', 'type', 'date', 'outcome', 'summary', 'nextAt',
+                               'by', 'byName', 'at', 'ts'])
+        && d.keys().hasAll(['memberId', 'type', 'date', 'outcome', 'by', 'at', 'ts'])
+        && d.memberId is string && d.memberId.size() > 0
+        && d.type in ['call', 'visit', 'message', 'meeting', 'other']
+        && d.outcome in ['reached', 'no_answer', 'needs_action']
+        && isoDate(d.date)
+        && str(d, 'memberName', 120)
+        && str(d, 'summary', 2000)
+        && optIsoDate(d, 'nextAt')
+        && d.by == me()
+        && str(d, 'byName', 120)
+        && d.at is number
+        && d.ts == request.time;
+    }
+
+    // ------------------------------------------------------------------ finance validators
+    function isMonth(v) {
+      return v is string && v.size() == 7;
+    }
+    function validMoney(v) {
+      return v is number && v > 0 && v <= 10000000;
+    }
+
+    // One subscription payment, donation or expense. A payment belongs to the month it pays for ("month").
+    function validLedgerEntry(d) {
+      return d.keys().hasOnly(['type', 'date', 'month', 'amount', 'memberId', 'memberName', 'donorType', 'donorName',
+                               'category', 'title', 'note', 'createdAt', 'createdBy', 'updatedAt', 'updatedBy'])
+        && d.keys().hasAll(['type', 'date', 'amount', 'createdAt', 'createdBy'])
+        && d.type in ['payment', 'donation', 'expense']
+        && isoDate(d.date)
+        && validMoney(d.amount)
+        && str(d, 'memberId', 80) && str(d, 'memberName', 120) && str(d, 'donorName', 120)
+        && str(d, 'title', 200) && str(d, 'note', 500)
+        && (d.type != 'payment' || (d.get('memberId', '').size() > 0 && isMonth(d.get('month', null))))
+        && (d.type != 'donation' || d.get('donorType', '') in ['servant', 'priest', 'other'])
+        && (d.type != 'expense' || d.get('category', '') in ['gifts', 'drinks', 'food', 'bookings', 'other']);
+    }
+
+    // Append-only record of every finance change.
+    function validLedgerLog(d) {
+      return d.keys().hasOnly(['entryId', 'kind', 'action', 'summary', 'before', 'after', 'by', 'byName', 'at', 'ts'])
+        && d.keys().hasAll(['entryId', 'kind', 'action', 'by', 'at', 'ts'])
+        && d.entryId is string && d.entryId.size() > 0 && d.entryId.size() <= 120
+        && d.kind in ['payment', 'donation', 'expense', 'plan', 'config']
+        && d.action in ['create', 'update', 'delete']
+        && str(d, 'summary', 400) && str(d, 'byName', 120)
+        && (d.get('before', null) == null || d.before is map)
+        && (d.get('after', null) == null || d.after is map)
+        && d.by == me()
+        && d.at is number
+        && d.ts == request.time;
+    }
+
+    // A servant's own arrangement: a different monthly amount, exemptions, first / last month.
+    function validPlan(d) {
+      return d.keys().hasOnly(['amount', 'amountFrom', 'exempt', 'exemptMonths', 'startMonth', 'endMonth', 'note', 'updatedAt', 'updatedBy'])
+        && (d.get('amount', null) == null || (d.amount is number && d.amount >= 0 && d.amount <= 1000000))
+        && (d.get('amountFrom', null) == null || isMonth(d.amountFrom))
+        && d.get('exempt', false) is bool
+        && d.get('exemptMonths', []) is list && d.get('exemptMonths', []).size() <= 240
+        && (d.get('startMonth', null) == null || isMonth(d.startMonth))
+        && (d.get('endMonth', null) == null || isMonth(d.endMonth))
+        && str(d, 'note', 300);
+    }
+
+    // Shared finance settings: the monthly amount (and its dated changes), the month collection starts and the opening balance.
+    function validFinanceConfig(d) {
+      return d.keys().hasOnly(['defaultAmount', 'changes', 'startMonth', 'openingBalance', 'setupAt', 'updatedAt', 'updatedBy'])
+        && d.defaultAmount is number && d.defaultAmount >= 0 && d.defaultAmount <= 1000000
+        && d.get('changes', []) is list && d.get('changes', []).size() <= 60
+        && (d.get('startMonth', null) == null || isMonth(d.startMonth))
+        && (d.get('setupAt', null) == null || d.setupAt is number)
+        && d.openingBalance is number && d.openingBalance >= -10000000 && d.openingBalance <= 10000000;
+    }
+
+    // ------------------------------------------------------------------ platform level
+    // Platform owners. Read-only for the person themselves (the app asks "am I an owner?"); made by hand in the console.
+    match /owners/{email} {
+      allow get: if signedIn() && email == me();
+      allow list: if false;
+      allow write: if false;
+    }
+
+    // Login index. Anybody reads their own entries (that is how the app finds their service); the owner reads all.
+    // An admin may add or remove only the entry of THEIR OWN service (the {sid} in the path), for any e-mail.
+    match /userServices/{email}/services/{sid} {
+      allow read: if signedIn() && (email == me() || isOwner());
+      allow create, update: if validMembership(email, sid, request.resource.data)
+                            && (isOwner() || (teamAdmin(sid) && isOpen(sid)));
+      allow delete: if isOwner() || (teamAdmin(sid) && isOpen(sid));
+    }
+
+    // ------------------------------------------------------------------ the service
+    match /services/{sid} {
+      // The team can read the service document even while the service is paused (the "under repair" notice needs it).
+      allow get: if teamMember(sid) || isOwner();
+      // Only the owner lists every service, creates one, or changes its pause state.
+      allow list: if isOwner();
+      allow create: if isOwner() && validService(request.resource.data)
+                    && sid.matches('[a-z0-9][a-z0-9-]{0,38}[a-z0-9]');
+      allow update: if validService(request.resource.data)
+                    && (isOwner()
+                        || (teamAdmin(sid) && isOpen(sid)
+                            && !request.resource.data.diff(resource.data).affectedKeys().hasAny(['paused', 'pauseNote', 'pausedAt', 'pausedBy'])));
+      allow delete: if false;
+
+      // The logo. The team reads it even while the service is paused.
+      match /branding/{docId} {
+        allow get: if docId == 'main' && (teamMember(sid) || isOwner());
+        allow create, update: if docId == 'main' && isAdmin(sid) && validBranding(request.resource.data);
+        allow delete: if docId == 'main' && isAdmin(sid);
+      }
+
+      // Team. Anyone signed-in may read THEIR OWN entry (that is how the app learns whether they are allowed in).
+      match /staff/{staffId} {
+        allow get: if signedIn() && (staffId == me() || isStaff(sid));
+        allow list: if isStaff(sid);
+        allow create, update: if isAdmin(sid) && validStaff(staffId, request.resource.data);
+        allow delete: if isAdmin(sid) && staffId != me();
+      }
+
+      match /members/{memberId} {
+        allow read: if isStaff(sid);
+        allow create: if (isAdmin(sid) && validMember(request.resource.data))
+                      || (isStaff(sid) && validNewMemberByServant(request.resource.data));
+        allow update: if (isAdmin(sid) && validMember(request.resource.data))
+                      || (isStaff(sid) && onlyFollowUpChanged());
+        allow delete: if isAdmin(sid);
+      }
+
+      match /meetings/{meetingId} {
+        allow read: if isStaff(sid);
+        allow create: if isAdmin(sid) && validMeeting(request.resource.data)
+                      && meetingId == request.resource.data.date + '_' + request.resource.data.type;
+        allow update: if isAdmin(sid) && validMeeting(request.resource.data);
+        allow delete: if false;
+      }
+
+      // Document id is "<meetingId>__<memberId>", so a person can be marked once per meeting (no duplicates).
+      match /attendance/{attId} {
+        allow read: if isStaff(sid);
+        allow create, update: if isStaff(sid) && validAttendance(attId, request.resource.data);
+        // Admins can undo any record; a servant can undo only their own.
+        allow delete: if isStaff(sid) && (isAdmin(sid) || resource.data.by == me());
+      }
+
+      // Follow-up log: append-only. Everyone on the team reads it (servants must know each person's situation).
+      match /followups/{followUpId} {
+        allow read: if isStaff(sid);
+        allow create: if isStaff(sid) && validFollowUp(request.resource.data);
+        allow update: if false;
+        allow delete: if isAdmin(sid);
+      }
+
+      // ---------------------------------------------------------------- finance: admins only (reads included)
+      match /ledger/{entryId} {
+        allow read: if isAdmin(sid);
+        allow create: if isAdmin(sid) && validLedgerEntry(request.resource.data) && request.resource.data.createdBy == me();
+        // An edit keeps who created the entry and when; the editor is recorded in updatedBy.
+        allow update: if isAdmin(sid) && validLedgerEntry(request.resource.data)
+                      && request.resource.data.type == resource.data.type
+                      && request.resource.data.createdBy == resource.data.createdBy
+                      && request.resource.data.createdAt == resource.data.createdAt
+                      && request.resource.data.get('updatedBy', '') == me();
+        allow delete: if isAdmin(sid);
+      }
+
+      match /ledgerLog/{logId} {
+        allow read: if isAdmin(sid);
+        allow create: if isAdmin(sid) && validLedgerLog(request.resource.data);
+        allow update, delete: if false;
+      }
+
+      match /duesPlans/{memberId} {
+        allow read: if isAdmin(sid);
+        allow create, update: if isAdmin(sid) && validPlan(request.resource.data);
+        allow delete: if isAdmin(sid);
+      }
+
+      match /financeConfig/{docId} {
+        allow read: if isAdmin(sid);
+        allow create, update: if isAdmin(sid) && docId == 'main' && validFinanceConfig(request.resource.data);
+        allow delete: if false;
+      }
+    }
+
+    // Everything else is closed.
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}

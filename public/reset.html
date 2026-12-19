@@ -1,0 +1,100 @@
+<!doctype html>
+<html lang="ar" dir="rtl">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>إصلاح التطبيق</title>
+  <meta name="robots" content="noindex, nofollow">
+  <meta name="theme-color" content="#003151">
+  <style>
+    /* Colours follow the service logo: navy background, gold accents. */
+    :root { --navy: #003151; --gold: #fec34b; --cream: #fdf3d8; }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0; min-height: 100dvh; display: grid; place-items: center; padding: 24px 16px;
+      background: var(--navy); color: #fff; line-height: 1.7;
+      font-family: 'Segoe UI', system-ui, -apple-system, 'Noto Sans Arabic', 'Noto Naskh Arabic', Tahoma, Arial, sans-serif;
+    }
+    main { width: 100%; max-width: 420px; text-align: center; display: grid; gap: 16px; }
+    img { width: 84px; height: 84px; border-radius: 50%; margin: 0 auto; border: 3px solid var(--gold); background: #fff; }
+    h1 { margin: 0; font-size: 1.4rem; color: var(--gold); }
+    p { margin: 0; color: var(--cream); }
+    ol { list-style: none; margin: 0; padding: 14px 16px; text-align: start; border-radius: 14px; background: rgba(255, 255, 255, 0.08); display: grid; gap: 6px; }
+    li::before { content: '○'; margin-inline-end: 8px; color: var(--gold); }
+    li.done::before { content: '✓'; }
+    li.fail::before { content: '✕'; color: #ff9b94; }
+    .btn {
+      display: inline-block; border: 0; border-radius: 12px; padding: 13px 18px; font: inherit; font-weight: 700;
+      background: var(--gold); color: var(--navy); text-decoration: none; cursor: pointer;
+    }
+    .btn.ghost { background: transparent; color: var(--gold); border: 1.5px solid var(--gold); }
+    .row { display: flex; gap: 10px; justify-content: center; flex-wrap: wrap; }
+    .bad { color: #ffb3ad; }
+  </style>
+</head>
+<body>
+  <main>
+    <img src="icons/icon-192.png" alt="" width="84" height="84">
+    <h1>إصلاح التطبيق</h1>
+    <p id="msg">جارٍ مسح الملفات المخزّنة للتطبيق على هذا الجهاز لتحميل أحدث نسخة. لا يتم حذف أي بيانات مسجّلة.</p>
+    <ol id="steps" aria-live="polite">
+      <li id="s-cache">مسح الملفات المخزّنة</li>
+      <li id="s-worker">إيقاف عامل التحديث القديم</li>
+      <li id="s-open">فتح التطبيق من جديد</li>
+    </ol>
+    <div class="row" id="actions" hidden>
+      <button type="button" class="btn" id="again">إعادة المحاولة</button>
+      <a class="btn ghost" href="./">فتح التطبيق كما هو</a>
+    </div>
+  </main>
+  <script>
+    // This page is never stored by the service worker (see sw.js), so it opens even when the stored app is broken.
+    // It deletes the stored app files and the service worker, then opens the app again from the network.
+    // It does not touch the data: the offline database and the sign-in live in other storage areas.
+    (function () {
+      var $ = function (id) { return document.getElementById(id); };
+      var mark = function (id, state) { $(id).className = state; };
+
+      function stop(text) {
+        $('msg').textContent = text;
+        $('msg').className = 'bad';
+        $('actions').hidden = false;
+      }
+
+      async function run() {
+        $('actions').hidden = true;
+        $('msg').className = '';
+        ['s-cache', 's-worker', 's-open'].forEach(function (id) { mark(id, ''); });
+
+        // Without a connection the app could not load itself again, so do nothing and say why.
+        if (navigator.onLine === false) {
+          stop('لا يوجد اتصال بالإنترنت. اتصل بالإنترنت ثم أعد المحاولة، وإلا لن يستطيع التطبيق تحميل نفسه بعد المسح.');
+          return;
+        }
+
+        try {
+          var keys = await caches.keys();
+          await Promise.all(keys.map(function (key) { return caches.delete(key); }));
+          mark('s-cache', 'done');
+        } catch (e) {
+          mark('s-cache', 'done'); // nothing was stored, or this browser has no cache storage
+        }
+
+        try {
+          var regs = (await navigator.serviceWorker.getRegistrations()) || [];
+          await Promise.all(regs.map(function (reg) { return reg.unregister(); }));
+          mark('s-worker', 'done');
+        } catch (e) {
+          mark('s-worker', 'done'); // no service worker on this device
+        }
+
+        mark('s-open', 'done');
+        setTimeout(function () { location.replace('./?_r=' + Date.now()); }, 900);
+      }
+
+      $('again').addEventListener('click', run);
+      run();
+    })();
+  </script>
+</body>
+</html>

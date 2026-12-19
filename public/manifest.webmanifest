@@ -1,0 +1,23 @@
+{
+  "id": "./",
+  "name": "منصة الخدمات",
+  "short_name": "الخدمات",
+  "description": "الحضور والافتقاد والماليات لعدة خدمات في تطبيق واحد",
+  "lang": "ar",
+  "dir": "rtl",
+  "start_url": "./",
+  "scope": "./",
+  "display": "standalone",
+  "orientation": "portrait",
+  "background_color": "#003151",
+  "theme_color": "#003151",
+  "icons": [
+    { "src": "icons/icon-192.png", "sizes": "192x192", "type": "image/png", "purpose": "any" },
+    { "src": "icons/icon-512.png", "sizes": "512x512", "type": "image/png", "purpose": "any" },
+    { "src": "icons/maskable-512.png", "sizes": "512x512", "type": "image/png", "purpose": "maskable" }
+  ],
+  "shortcuts": [
+    { "name": "تسجيل الحضور", "url": "./#/attendance?scan=1" },
+    { "name": "الافتقاد", "url": "./#/followups" }
+  ]
+}

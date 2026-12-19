@@ -1,0 +1,17 @@
+node_modules/
+.env
+.env.*
+dist/
+build/
+.firebase/
+*.log
+firestore-debug.log*
+ui-debug.log*
+npm-debug.log*
+.next/
+out/
+coverage/
+.DS_Store
+Thumbs.db
+*.log
+firestore-debug.log*
